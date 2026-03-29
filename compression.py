@@ -237,11 +237,173 @@ class VBEPostings:
         """
         return VBEPostings.vb_decode(encoded_tf_list)
 
+class EGPostings:
+    """
+    Bit-level compression using Elias-Gamma Encoding.
+
+    For docIDs: gaps are computed first (like VBEPostings), then each gap is
+    encoded with Elias-Gamma. For TFs: values are encoded directly (no gap).
+
+    Elias-Gamma encodes a positive integer n as:
+        - floor(log2(n)) zero bits  (unary length prefix)
+        - 1 bit                     (separator)
+        - n - 2^floor(log2(n)) in binary using floor(log2(n)) bits  (remainder)
+
+    Examples: 1->"1", 2->"010", 3->"011", 4->"00100", 7->"00111"
+
+    A 4-byte big-endian count is prepended to each encoded stream so the
+    decoder knows how many integers to expect (trailing zero-padding bits
+    would otherwise be ambiguous).
+
+    ASUMSI: postings_list untuk sebuah term MUAT di memori!
+    """
+
+    @staticmethod
+    def _encode_number(n, bits):
+        """Append Elias-Gamma encoding of n >= 1 to bits list."""
+        k = n.bit_length() - 1          # floor(log2(n))
+        bits.extend([0] * k)            # k zero-bits (unary prefix)
+        bits.append(1)                  # separator bit
+        for shift in range(k - 1, -1, -1):
+            bits.append((n >> shift) & 1)
+
+    @staticmethod
+    def _bits_to_bytes(bits):
+        """Pack list of bits (0/1 ints) into bytes, zero-padding the final byte."""
+        remainder = len(bits) % 8
+        if remainder:
+            bits = bits + [0] * (8 - remainder)
+        result = bytearray()
+        for i in range(0, len(bits), 8):
+            byte = 0
+            for j in range(8):
+                byte = (byte << 1) | bits[i + j]
+            result.append(byte)
+        return bytes(result)
+
+    @staticmethod
+    def _bytes_to_bits(data):
+        """Unpack bytes into a list of bits (MSB first)."""
+        bits = []
+        for byte in data:
+            for shift in range(7, -1, -1):
+                bits.append((byte >> shift) & 1)
+        return bits
+
+    @staticmethod
+    def _decode_number(bits, pos):
+        """Decode one Elias-Gamma number starting at pos. Returns (value, new_pos)."""
+        k = 0
+        while pos < len(bits) and bits[pos] == 0:
+            k += 1
+            pos += 1
+        pos += 1        # skip separator '1' bit
+        value = 1
+        for _ in range(k):
+            value = (value << 1) | bits[pos]
+            pos += 1
+        return value, pos
+
+    @staticmethod
+    def encode(postings_list):
+        """
+        Encode postings_list menjadi stream of bytes dengan Elias-Gamma Encoding.
+        Diubah dulu ke gap-based list sebelum di-encode.
+
+        Parameters
+        ----------
+        postings_list: List[int]
+            List of docIDs (postings)
+
+        Returns
+        -------
+        bytes
+            4-byte count prefix + Elias-Gamma encoded bit stream packed into bytes
+        """
+        gaps = [postings_list[0]]
+        for i in range(1, len(postings_list)):
+            gaps.append(postings_list[i] - postings_list[i - 1])
+        bits = []
+        for g in gaps:
+            EGPostings._encode_number(g, bits)
+        count_bytes = len(postings_list).to_bytes(4, 'big')
+        return count_bytes + EGPostings._bits_to_bytes(bits)
+
+    @staticmethod
+    def decode(encoded_postings_list):
+        """
+        Decodes postings_list dari stream of bytes (Elias-Gamma).
+        Hasil decode masih gap-based, perlu direkonstruksi ke absolute docIDs.
+
+        Parameters
+        ----------
+        encoded_postings_list: bytes
+
+        Returns
+        -------
+        List[int]
+            list of docIDs
+        """
+        count = int.from_bytes(encoded_postings_list[:4], 'big')
+        bits = EGPostings._bytes_to_bits(encoded_postings_list[4:])
+        gaps = []
+        pos = 0
+        for _ in range(count):
+            val, pos = EGPostings._decode_number(bits, pos)
+            gaps.append(val)
+        result = [gaps[0]]
+        for i in range(1, len(gaps)):
+            result.append(result[-1] + gaps[i])
+        return result
+
+    @staticmethod
+    def encode_tf(tf_list):
+        """
+        Encode list of term frequencies dengan Elias-Gamma Encoding.
+        TF di-encode langsung tanpa gap (TF >= 1 selalu valid untuk Elias-Gamma).
+
+        Parameters
+        ----------
+        tf_list: List[int]
+
+        Returns
+        -------
+        bytes
+        """
+        bits = []
+        for tf in tf_list:
+            EGPostings._encode_number(tf, bits)
+        count_bytes = len(tf_list).to_bytes(4, 'big')
+        return count_bytes + EGPostings._bits_to_bytes(bits)
+
+    @staticmethod
+    def decode_tf(encoded_tf_list):
+        """
+        Decodes list of term frequencies dari stream of bytes (Elias-Gamma).
+
+        Parameters
+        ----------
+        encoded_tf_list: bytes
+
+        Returns
+        -------
+        List[int]
+        """
+        count = int.from_bytes(encoded_tf_list[:4], 'big')
+        bits = EGPostings._bytes_to_bits(encoded_tf_list[4:])
+        result = []
+        pos = 0
+        for _ in range(count):
+            val, pos = EGPostings._decode_number(bits, pos)
+            result.append(val)
+        return result
+
+
 if __name__ == '__main__':
-    
+
     postings_list = [34, 67, 89, 454, 2345738]
     tf_list = [12, 10, 3, 4, 1]
-    for Postings in [StandardPostings, VBEPostings]:
+    for Postings in [StandardPostings, VBEPostings, EGPostings]:
         print(Postings.__name__)
         encoded_postings_list = Postings.encode(postings_list)
         encoded_tf_list = Postings.encode_tf(tf_list)
