@@ -223,6 +223,51 @@ class BSBIIndex:
             docs = [(score, self.doc_id_map[doc_id]) for (doc_id, score) in scores.items()]
             return sorted(docs, key = lambda x: x[0], reverse = True)[:k]
 
+    def retrieve_bm25(self, query, k=10, k1=1.2, b=0.75):
+        """
+        Ranked retrieval using BM25 scoring (TaaT scheme).
+        Returns top-K results sorted by score descending.
+
+        Score(t, D) = IDF(t) * (tf(t,D) * (k1 + 1)) / (tf(t,D) + k1 * (1 - b + b * |D| / avgdl))
+        IDF(t)      = log(N / df(t))
+
+        Parameters
+        ----------
+        query: str
+        k    : int   number of top results to return
+        k1   : float term saturation parameter (default 1.2)
+        b    : float length normalization parameter (default 0.75)
+
+        Returns
+        -------
+        List[(float, str)]
+            Top-K (score, doc_path) tuples sorted descending by BM25 score.
+        """
+        if len(self.term_id_map) == 0 or len(self.doc_id_map) == 0:
+            self.load()
+
+        terms = [self.term_id_map[word] for word in query.split()]
+        with InvertedIndexReader(self.index_name, self.postings_encoding, directory=self.output_dir) as merged_index:
+            N = len(merged_index.doc_length)
+            avgdl = merged_index.avg_doc_length if merged_index.avg_doc_length > 0 \
+                    else (sum(merged_index.doc_length.values()) / N if N > 0 else 1.0)
+
+            scores = {}
+            for term in terms:
+                if term not in merged_index.postings_dict:
+                    continue
+                df = merged_index.postings_dict[term][1]
+                idf = math.log(N / df)
+                postings, tf_list = merged_index.get_postings_list(term)
+                for doc_id, tf in zip(postings, tf_list):
+                    dl = merged_index.doc_length.get(doc_id, avgdl)
+                    numerator = tf * (k1 + 1)
+                    denominator = tf + k1 * (1 - b + b * dl / avgdl)
+                    scores[doc_id] = scores.get(doc_id, 0.0) + idf * (numerator / denominator)
+
+            docs = [(score, self.doc_id_map[doc_id]) for doc_id, score in scores.items()]
+            return sorted(docs, key=lambda x: x[0], reverse=True)[:k]
+
     def index(self):
         """
         Base indexing code
@@ -249,6 +294,11 @@ class BSBIIndex:
                 indices = [stack.enter_context(InvertedIndexReader(index_id, self.postings_encoding, directory=self.output_dir))
                                for index_id in self.intermediate_indices]
                 self.merge(indices, merged_index)
+
+            # Precompute average document length for BM25
+            N = len(merged_index.doc_length)
+            if N > 0:
+                merged_index.avg_doc_length = sum(merged_index.doc_length.values()) / N
 
 
 if __name__ == "__main__":
