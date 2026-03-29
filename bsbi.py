@@ -268,6 +268,138 @@ class BSBIIndex:
             docs = [(score, self.doc_id_map[doc_id]) for doc_id, score in scores.items()]
             return sorted(docs, key=lambda x: x[0], reverse=True)[:k]
 
+    def retrieve_bm25_wand(self, query, k=10, k1=1.2, b=0.75):
+        """
+        WAND (Weak AND) Top-K BM25 retrieval.
+
+        Uses per-term upper bounds stored in postings_dict to skip documents
+        that cannot make it into the top-K heap, reducing the number of full
+        BM25 score evaluations needed.
+
+        Algorithm:
+        1. Load posting lists for all query terms into memory.
+        2. Maintain a finger (pointer) per term and a min-heap of size k.
+        3. Each iteration:
+           a. Sort terms by their current finger doc-ID (ascending).
+           b. Find the pivot: first term index where cumulative UB >= threshold.
+           c. If no pivot found, we are done (no remaining doc can enter top-K).
+           d. If all terms up to the pivot share the same current doc-ID,
+              fully score that doc and advance all fingers past it.
+           e. Otherwise, binary-search advance all fingers before the pivot
+              to the pivot's doc-ID.
+        4. threshold = score of the k-th best doc found so far (0 while heap < k).
+
+        Parameters
+        ----------
+        query: str
+        k    : int
+        k1   : float BM25 term saturation parameter (default 1.2)
+        b    : float BM25 length normalization parameter (default 0.75)
+
+        Returns
+        -------
+        List[(float, str)]
+            Top-K (score, doc_path) tuples sorted descending by BM25 score.
+        """
+        if len(self.term_id_map) == 0 or len(self.doc_id_map) == 0:
+            self.load()
+
+        with InvertedIndexReader(self.index_name, self.postings_encoding, directory=self.output_dir) as merged_index:
+            N = len(merged_index.doc_length)
+            avgdl = merged_index.avg_doc_length if merged_index.avg_doc_length > 0 \
+                    else (sum(merged_index.doc_length.values()) / N if N > 0 else 1.0)
+
+            # Build term_data: [ub, idf, postings, tf_list, finger_idx]
+            term_data = []
+            for word in query.split():
+                term_id = self.term_id_map[word]
+                if term_id not in merged_index.postings_dict:
+                    continue
+                entry = merged_index.postings_dict[term_id]
+                df  = entry[1]
+                idf = math.log(N / df)
+                ub  = entry[4] if len(entry) > 4 else idf * (k1 + 1)
+                postings, tf_list = merged_index.get_postings_list(term_id)
+                term_data.append([ub, idf, postings, tf_list, 0])
+
+            if not term_data:
+                return []
+
+            top_k_heap = []  # min-heap: (score, doc_id)
+            threshold  = 0.0
+
+            def full_score(doc_id):
+                """Compute full BM25 score for doc_id across all query terms."""
+                dl = merged_index.doc_length.get(doc_id, avgdl)
+                score = 0.0
+                for td in term_data:
+                    ub, idf, postings, tf_list, fi = td
+                    # Binary search for doc_id in postings[fi:]
+                    lo, hi = fi, len(postings)
+                    while lo < hi:
+                        mid = (lo + hi) // 2
+                        if postings[mid] < doc_id:
+                            lo = mid + 1
+                        else:
+                            hi = mid
+                    if lo < len(postings) and postings[lo] == doc_id:
+                        tf = tf_list[lo]
+                        score += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl))
+                return score
+
+            while True:
+                # Drop exhausted terms
+                term_data = [td for td in term_data if td[4] < len(td[2])]
+                if not term_data:
+                    break
+
+                # Sort by current finger's doc-ID
+                term_data.sort(key=lambda td: td[2][td[4]])
+
+                # Find pivot: first index where cumulative UB >= threshold
+                cum_ub     = 0.0
+                pivot_idx  = len(term_data)
+                for i, td in enumerate(term_data):
+                    cum_ub += td[0]
+                    if cum_ub >= threshold:
+                        pivot_idx = i
+                        break
+
+                if pivot_idx == len(term_data):
+                    break  # no remaining doc can reach threshold
+
+                pivot_doc = term_data[pivot_idx][2][term_data[pivot_idx][4]]
+
+                # Check whether all terms up to pivot already point at pivot_doc
+                if all(td[2][td[4]] == pivot_doc for td in term_data[:pivot_idx + 1]):
+                    score = full_score(pivot_doc)
+                    if len(top_k_heap) < k:
+                        heapq.heappush(top_k_heap, (score, pivot_doc))
+                        if len(top_k_heap) == k:
+                            threshold = top_k_heap[0][0]
+                    elif score > top_k_heap[0][0]:
+                        heapq.heapreplace(top_k_heap, (score, pivot_doc))
+                        threshold = top_k_heap[0][0]
+                    # Advance all fingers past pivot_doc
+                    for td in term_data:
+                        while td[4] < len(td[2]) and td[2][td[4]] <= pivot_doc:
+                            td[4] += 1
+                else:
+                    # Advance fingers before pivot to pivot_doc via binary search
+                    for td in term_data[:pivot_idx]:
+                        lo, hi = td[4], len(td[2])
+                        while lo < hi:
+                            mid = (lo + hi) // 2
+                            if td[2][mid] < pivot_doc:
+                                lo = mid + 1
+                            else:
+                                hi = mid
+                        td[4] = lo
+
+        result = [(score, self.doc_id_map[doc_id])
+                  for score, doc_id in sorted(top_k_heap, reverse=True)]
+        return result
+
     def index(self):
         """
         Base indexing code
@@ -299,6 +431,16 @@ class BSBIIndex:
             N = len(merged_index.doc_length)
             if N > 0:
                 merged_index.avg_doc_length = sum(merged_index.doc_length.values()) / N
+
+            # Precompute per-term BM25 upper bounds for WAND retrieval.
+            # UB(t) = IDF(t) * (k1 + 1) is a safe upper bound because the
+            # BM25 TF component tf*(k1+1)/(tf+k1*...) is always < (k1+1).
+            k1_default = 1.2
+            for term_id, entry in merged_index.postings_dict.items():
+                df  = entry[1]
+                idf = math.log(N / df) if df > 0 else 0.0
+                ub  = idf * (k1_default + 1)
+                merged_index.postings_dict[term_id] = (entry[0], entry[1], entry[2], entry[3], ub)
 
 
 if __name__ == "__main__":

@@ -12,8 +12,14 @@ queries = ["alkylated with radioactive iodoacetate", \
            "lipid metabolism in toxemia and normal pregnancy"]
            
 for query in queries:
-    print("Query  : ", query)
-    print("Results:")
-    for (score, doc) in BSBI_instance.retrieve_tfidf(query, k = 10):
-        print(f"{doc:30} {score:>.3f}")
+    print("Query  :", query)
+    print("\n[TF-IDF]")
+    for (score, doc) in BSBI_instance.retrieve_tfidf(query, k=10):
+        print(f"  {doc:45} {score:.3f}")
+    print("\n[BM25]")
+    for (score, doc) in BSBI_instance.retrieve_bm25(query, k=10):
+        print(f"  {doc:45} {score:.3f}")
+    print("\n[BM25 + WAND]")
+    for (score, doc) in BSBI_instance.retrieve_bm25_wand(query, k=10):
+        print(f"  {doc:45} {score:.3f}")
     print()
