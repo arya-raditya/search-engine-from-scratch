@@ -37,4 +37,5 @@ Thumbs.db
 
 # Project-specific: generated index files
 index/
+index_spimi/
 tmp/
