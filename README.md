@@ -1,15 +1,16 @@
 # Search Engine from Scratch
 
-*A search engine built from the ground up in pure Python, no search engine libraries. This project is part of my Information Retrieval (Temu Balik Informasi) course at Universitas Indonesia.*
+*A search engine built from the ground up in pure Python — no search engine libraries. This project is part of my Information Retrieval (Temu Balik Informasi) course at Universitas Indonesia.*
 
 ## Overview
 
-The goal of this project is to implement the core components of a search engine from scratch: document indexing, postings compression, ranked retrieval, and evaluation. The system is built on top of an inverted index with support for multiple ranking models and compression schemes.
+The goal of this project is to implement the core components of a search engine from scratch: document indexing, postings compression, text preprocessing, ranked retrieval, and evaluation. The system is built on top of an inverted index with support for multiple indexing strategies, ranking models, and compression schemes.
 
 ## Installation
 
 ```bash
-pip install tqdm
+pip install tqdm nltk
+python -c "import nltk; nltk.download('stopwords')"
 ```
 
 ## How to Run
@@ -17,6 +18,11 @@ pip install tqdm
 **Step 1 — Build the index** (required before anything else):
 ```bash
 python bsbi.py
+```
+
+Or alternatively using SPIMI:
+```bash
+python spimi.py
 ```
 
 **Step 2 — Try some queries:**
@@ -37,7 +43,18 @@ python compression.py
 ## Features
 
 ### Indexing
-Documents are indexed using **BSBI (Blocked Sort-Based Indexing)**. The index stores both postings lists and per-term frequencies, enabling TF-based ranking.
+Two indexing strategies are available, both producing an identical on-disk index format:
+
+- **BSBI (Blocked Sort-Based Indexing)** — processes the collection in fixed blocks, sorts (termID, docID) pairs globally per block, then merges all blocks into a single inverted index.
+- **SPIMI (Single-Pass In-Memory Indexing)** — builds the posting dictionary in-memory directly without global sorting. Flushes to disk when a configurable memory limit is reached, then merges all partial indices.
+
+### Text Preprocessing
+Before indexing and at query time, all tokens go through:
+1. **Lowercasing**
+2. **Stopword removal** — using NLTK's English stopword list
+3. **Stemming** — using the Porter Stemmer
+
+Applying preprocessing improved retrieval quality noticeably (MAP BM25: 0.513 → 0.586).
 
 ### Compression
 The inverted index supports two compression schemes, both using gap encoding on doc IDs:
@@ -48,9 +65,7 @@ The inverted index supports two compression schemes, both using gap encoding on 
 ### Retrieval
 - **TF-IDF** — `score(t, D) = log(N/df(t)) × (1 + log tf(t,D))`
 - **BM25** — `score(t, D) = IDF(t) × tf(t,D)×(k1+1) / (tf(t,D) + k1×(1−b + b×|D|/avgdl))` with `k1=1.2`, `b=0.75`. Average document length is precomputed at indexing time.
-
-### WAND Top-K Retrieval
-BM25 retrieval is also available with **WAND (Weak AND)**: an algorithm that skips non-competitive documents using per-term upper bounds, avoiding full scoring of the entire collection.
+- **WAND Top-K** — efficient BM25 Top-K retrieval using per-term upper bounds to skip non-competitive documents, avoiding full scoring of the entire collection.
 
 ### Evaluation
 The evaluation pipeline runs 30 queries against ground-truth relevance judgments and compares TF-IDF vs BM25:
@@ -59,10 +74,10 @@ The evaluation pipeline runs 30 queries against ground-truth relevance judgments
 =======================================================
 Metric                        TF-IDF            BM25
 =======================================================
-RBP (p=0.8)                   0.5980          0.6285
-NDCG@10                       0.6295          0.6546
-NDCG@1000                     0.7925          0.8038
-MAP                           0.4948          0.5130
+RBP (p=0.8)                   0.6457          0.6582
+NDCG@10                       0.6774          0.6783
+NDCG@1000                     0.8319          0.8437
+MAP                           0.5633          0.5859
 =======================================================
 ```
 
