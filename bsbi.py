@@ -9,6 +9,8 @@ from index import InvertedIndexReader, InvertedIndexWriter
 from util import IdMap, sorted_merge_posts_and_tfs
 from compression import StandardPostings, VBEPostings
 from tqdm import tqdm
+from nltk.stem import PorterStemmer
+from nltk.corpus import stopwords
 
 class BSBIIndex:
     """
@@ -31,8 +33,21 @@ class BSBIIndex:
         self.index_name = index_name
         self.postings_encoding = postings_encoding
 
+        self.stemmer   = PorterStemmer()
+        self.stop_words = set(stopwords.words('english'))
+
         # Untuk menyimpan nama-nama file dari semua intermediate inverted index
         self.intermediate_indices = []
+
+    def preprocess(self, token):
+        """
+        Preprocess a single token: lowercase, remove stopwords, apply stemming.
+        Returns the stemmed token, or None if the token should be discarded.
+        """
+        token = token.lower()
+        if token in self.stop_words:
+            return None
+        return self.stemmer.stem(token)
 
     def save(self):
         """Menyimpan doc_id_map and term_id_map ke output directory via pickle"""
@@ -89,7 +104,9 @@ class BSBIIndex:
             docname = dir + "/" + filename
             with open(docname, "r", encoding = "utf8", errors = "surrogateescape") as f:
                 for token in f.read().split():
-                    td_pairs.append((self.term_id_map[token], self.doc_id_map[docname]))
+                    processed = self.preprocess(token)
+                    if processed is not None:
+                        td_pairs.append((self.term_id_map[processed], self.doc_id_map[docname]))
 
         return td_pairs
 
@@ -203,7 +220,9 @@ class BSBIIndex:
         if len(self.term_id_map) == 0 or len(self.doc_id_map) == 0:
             self.load()
 
-        terms = [self.term_id_map[word] for word in query.split()]
+        terms = [self.term_id_map[self.stemmer.stem(w.lower())]
+                 for w in query.split()
+                 if w.lower() not in self.stop_words]
         with InvertedIndexReader(self.index_name, self.postings_encoding, directory=self.output_dir) as merged_index:
 
             scores = {}
@@ -246,7 +265,9 @@ class BSBIIndex:
         if len(self.term_id_map) == 0 or len(self.doc_id_map) == 0:
             self.load()
 
-        terms = [self.term_id_map[word] for word in query.split()]
+        terms = [self.term_id_map[self.stemmer.stem(w.lower())]
+                 for w in query.split()
+                 if w.lower() not in self.stop_words]
         with InvertedIndexReader(self.index_name, self.postings_encoding, directory=self.output_dir) as merged_index:
             N = len(merged_index.doc_length)
             avgdl = merged_index.avg_doc_length if merged_index.avg_doc_length > 0 \
@@ -312,7 +333,9 @@ class BSBIIndex:
             # Build term_data: [ub, idf, postings, tf_list, finger_idx]
             term_data = []
             for word in query.split():
-                term_id = self.term_id_map[word]
+                if word.lower() in self.stop_words:
+                    continue
+                term_id = self.term_id_map[self.stemmer.stem(word.lower())]
                 if term_id not in merged_index.postings_dict:
                     continue
                 entry = merged_index.postings_dict[term_id]
